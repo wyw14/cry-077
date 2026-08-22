@@ -1,0 +1,24 @@
+# Local configuration and runtime data
+.env
+var/
+*.log
+*.pid
+
+# Go outputs and coverage
+bin/
+coverage.out
+coverage.html
+*.test
+
+# Frontend dependencies and generated output
+web/node_modules/
+web/dist/
+web/.vite/
+web/coverage/
+*.tsbuildinfo
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

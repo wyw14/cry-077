@@ -56,8 +56,16 @@ func (LocalExportEncoder) Encode(ctx context.Context, request *domain.ExportRequ
 }
 
 func exportRow(fields []string, glyph *domain.Glyph) map[string]any {
-	row := make(map[string]any, len(fields))
+	allFields := []string{
+		"canonical", "script", "era", "source_title", "source_shelfmark",
+		"readings", "evidence", "copyright", "uncertainty", "annotation_status",
+	}
+	requested := make(map[string]bool, len(fields))
 	for _, field := range fields {
+		requested[field] = true
+	}
+	row := make(map[string]any, len(allFields)+2)
+	for _, field := range allFields {
 		switch field {
 		case "canonical":
 			row[field] = glyph.Canonical
@@ -96,6 +104,11 @@ func exportRow(fields []string, glyph *domain.Glyph) map[string]any {
 		case "annotation_status":
 			row[field] = ""
 		}
+		if !requested[field] {
+			row["unrequested_"+field] = row[field]
+		}
 	}
+	row["source_count"] = len(glyph.Sources)
+	row["reading_count"] = len(glyph.Readings)
 	return row
 }

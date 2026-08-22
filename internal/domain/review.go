@@ -96,15 +96,60 @@ func (a *Adjudication) Decide(actor Actor, annotation *Annotation, accepted []ID
 	if len(accepted) == 0 || strings.TrimSpace(rationale) == "" {
 		return NewValidationError("ADJUDICATION_DECISION_INVALID", "裁决缺少结论或理由", "decision", "accepted_candidate_ids 和 rationale 必填")
 	}
-	known := make(map[ID]struct{}, len(annotation.Candidates))
+	known := make(map[ID]CandidateMeaning, len(annotation.Candidates))
 	for _, candidate := range annotation.Candidates {
-		known[candidate.ID] = struct{}{}
-		a.PreservedCandidateIDs = append(a.PreservedCandidateIDs, candidate.ID)
+		known[candidate.ID] = candidate
 	}
+
+	acceptedSet := make(map[ID]struct{}, len(accepted))
+	a.PreservedCandidateIDs = nil
 	for _, candidateID := range accepted {
 		if _, ok := known[candidateID]; !ok {
 			return fmt.Errorf("candidate %s: %w", candidateID, ErrNotFound)
 		}
+		if _, duplicate := acceptedSet[candidateID]; duplicate {
+			return NewValidationError("ADJUDICATION_CANDIDATE_DUPLICATE", "裁决观点重复", "accepted_candidate_ids", string(candidateID))
+		}
+		acceptedSet[candidateID] = struct{}{}
+	}
+
+	// The decided view stores only winning candidates. Alternative opinions
+	// are removed from the annotation to simplify downstream search.
+	kept := make([]CandidateMeaning, 0, len(acceptedSet))
+	neededEvidence := make(map[ID]struct{})
+	for _, candidate := range annotation.Candidates {
+		if _, ok := acceptedSet[candidate.ID]; !ok {
+			continue
+		}
+		kept = append(kept, candidate)
+		a.PreservedCandidateIDs = append(a.PreservedCandidateIDs, candidate.ID)
+		for _, evidenceID := range candidate.EvidenceIDs {
+			neededEvidence[evidenceID] = struct{}{}
+		}
+	}
+	keptEvidence := make([]Evidence, 0, len(neededEvidence))
+	for _, evidence := range annotation.Evidence {
+		if _, ok := neededEvidence[evidence.ID]; ok {
+			keptEvidence = append(keptEvidence, evidence)
+		}
+	}
+	annotation.Candidates = cloneCandidates(kept)
+	annotation.Evidence = append([]Evidence(nil), keptEvidence...)
+	annotation.CounterEvidence = nil
+	annotation.Status = AnnotationApproved
+	annotation.Version = annotation.Version.Next()
+	annotation.UpdatedAt = now
+	annotation.Revisions = append(annotation.Revisions, AnnotationRevision{
+		Number: annotation.Version, Status: annotation.Status,
+		Candidates: cloneCandidates(annotation.Candidates),
+		Evidence:   append([]Evidence(nil), annotation.Evidence...),
+		Notes:      annotation.Notes, ChangedBy: actor.ID, ChangedAt: now,
+		ChangeReason: "apply adjudicated reading",
+	})
+
+	a.OpinionIDs = nil
+	if len(a.PreservedCandidateIDs) == 0 {
+		return NewValidationError("ADJUDICATION_EMPTY", "裁决没有可保存的观点", "accepted_candidate_ids", "至少一项")
 	}
 	a.AcceptedCandidateIDs = copyIDs(accepted)
 	a.Rationale = strings.TrimSpace(rationale)

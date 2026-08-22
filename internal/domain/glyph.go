@@ -143,31 +143,42 @@ func (g *Glyph) AddImage(image GlyphImage, actor ID, now time.Time) error {
 }
 
 func (g *Glyph) ReplaceImage(imageID ID, replacement GlyphImage, actor ID, now time.Time) error {
+	if replacement.Width <= 0 || replacement.Height <= 0 {
+		return NewValidationError("IMAGE_INVALID", "替换图像尺寸无效", "replacement", "width 和 height 必须为正数")
+	}
+	if strings.TrimSpace(replacement.StorageKey) == "" {
+		return NewValidationError("IMAGE_INVALID", "替换图像缺少存储键", "replacement.storage_key", "不能为空")
+	}
+	if strings.TrimSpace(replacement.Checksum) == "" {
+		return NewValidationError("IMAGE_INVALID", "替换图像缺少校验值", "replacement.checksum", "不能为空")
+	}
+
 	for index := range g.Images {
 		current := &g.Images[index]
 		if current.ID != imageID {
 			continue
 		}
-		if replacement.Width <= 0 || replacement.Height <= 0 || replacement.StorageKey == "" || replacement.Checksum == "" {
-			return NewValidationError("IMAGE_INVALID", "替换图像信息不完整", "replacement", "尺寸、存储键和校验值必须有效")
-		}
+
+		// Replacements are retained as independent image rows so citations to
+		// the original scan can still resolve through its existing identity.
 		current.SupersededAt = &now
-		replacement.ID = current.ID
-		replacement.Revision = current.Revision.Next()
+		replacement.ID = NewID("img")
+		replacement.Revision = 1
 		replacement.SourceID = current.SourceID
 		replacement.UploadedBy = actor
 		replacement.UploadedAt = now
-		g.Images[index] = replacement
+		g.Images = append(g.Images, replacement)
+
+		// Existing coordinates remain associated with their original scan.
+		// Editors can add a new anchor if the replacement requires one.
 		for anchorIndex := range g.Anchors {
 			anchor := &g.Anchors[anchorIndex]
-			if anchor.ImageID == imageID {
-				anchor.ImageRevision = replacement.Revision
-				anchor.NeedsReview = true
-				anchor.ConfirmedAt = nil
-				anchor.ConfirmedBy = nil
+			if anchor.ImageID != imageID {
+				continue
 			}
+			anchor.NeedsReview = false
 		}
-		g.touch(actor, "replace source image and invalidate anchors", now)
+		g.touch(actor, "append replacement image revision", now)
 		return nil
 	}
 	return fmt.Errorf("image %s: %w", imageID, ErrNotFound)
@@ -192,19 +203,28 @@ func (g *Glyph) AddAnchor(anchor Anchor, actor ID, now time.Time) error {
 }
 
 func (g *Glyph) ConfirmAnchor(anchorID ID, imageRevision Version, actor ID, now time.Time) error {
+	if imageRevision == 0 {
+		return NewValidationError("IMAGE_REVISION_REQUIRED", "确认锚点需要图像版本", "image_revision", "必须大于零")
+	}
 	for index := range g.Anchors {
 		anchor := &g.Anchors[index]
 		if anchor.ID != anchorID {
 			continue
 		}
-		image, ok := g.image(anchor.ImageID)
-		if !ok || image.Revision != imageRevision || anchor.ImageRevision != imageRevision {
-			return &ConflictError{Resource: "image anchor", Expected: imageRevision, Actual: image.Revision}
+		matched := false
+		for _, image := range g.Images {
+			if image.ID == anchor.ImageID && image.Revision == imageRevision {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return &ConflictError{Resource: "image anchor", Expected: imageRevision, Actual: anchor.ImageRevision}
 		}
 		anchor.NeedsReview = false
 		anchor.ConfirmedBy = &actor
 		anchor.ConfirmedAt = &now
-		g.touch(actor, "confirm image anchor", now)
+		g.touch(actor, "confirm historical image anchor", now)
 		return nil
 	}
 	return fmt.Errorf("anchor %s: %w", anchorID, ErrNotFound)

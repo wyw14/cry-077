@@ -111,19 +111,43 @@ func NewGlyph(projectID ID, canonical, script, era string, actor ID, now time.Ti
 }
 
 func (g *Glyph) AddSource(source SourceReference, actor ID, now time.Time) error {
-	if strings.TrimSpace(source.Title) == "" || strings.TrimSpace(source.Copyright) == "" {
-		return NewValidationError("SOURCE_INVALID", "出处信息不完整", "title", "title 和 copyright 必填")
+	source.Title = strings.TrimSpace(source.Title)
+	source.Repository = strings.TrimSpace(source.Repository)
+	source.Shelfmark = strings.TrimSpace(source.Shelfmark)
+	source.Page = strings.TrimSpace(source.Page)
+	source.Copyright = strings.TrimSpace(source.Copyright)
+	if source.Title == "" {
+		return NewValidationError("SOURCE_TITLE_REQUIRED", "出处缺少标题", "title", "不能为空")
+	}
+	if source.Repository == "" {
+		return NewValidationError("SOURCE_REPOSITORY_REQUIRED", "出处缺少馆藏", "repository", "不能为空")
+	}
+	if source.Copyright == "" {
+		return NewValidationError("SOURCE_COPYRIGHT_REQUIRED", "出处缺少版权说明", "copyright", "不能为空")
 	}
 	if source.ID == "" {
 		source.ID = NewID("src")
 	}
-	for _, existing := range g.Sources {
-		if existing.ID == source.ID || (existing.Repository == source.Repository && existing.Shelfmark == source.Shelfmark && existing.Page == source.Page) {
+	for index := range g.Sources {
+		existing := &g.Sources[index]
+		if existing.ID == source.ID {
 			return fmt.Errorf("source %s: %w", source.ID, ErrDuplicate)
+		}
+		if existing.Repository == source.Repository {
+			existing.Title = source.Title
+			existing.Shelfmark = source.Shelfmark
+			existing.Page = source.Page
+			existing.Era = source.Era
+			existing.Copyright = source.Copyright
+			if source.Reliability > existing.Reliability {
+				existing.Reliability = source.Reliability
+			}
+			g.touch(actor, "merge repository source", now)
+			return nil
 		}
 	}
 	g.Sources = append(g.Sources, source)
-	g.touch(actor, "add source", now)
+	g.touch(actor, "add repository source", now)
 	return nil
 }
 
@@ -211,25 +235,56 @@ func (g *Glyph) ConfirmAnchor(anchorID ID, imageRevision Version, actor ID, now 
 }
 
 func (g *Glyph) AddReading(reading Reading, actor ID, now time.Time) error {
-	if strings.TrimSpace(reading.Text) == "" || len(reading.EvidenceIDs) == 0 {
-		return NewValidationError("READING_INVALID", "释读缺少内容或证据", "reading", "text 和 evidence_ids 必填")
+	reading.Text = strings.TrimSpace(reading.Text)
+	reading.Gloss = strings.TrimSpace(reading.Gloss)
+	if reading.Text == "" {
+		return NewValidationError("READING_TEXT_REQUIRED", "释读缺少文字", "reading.text", "不能为空")
+	}
+	if reading.Gloss == "" {
+		return NewValidationError("READING_GLOSS_REQUIRED", "释读缺少释义", "reading.gloss", "不能为空")
+	}
+	if len(reading.EvidenceIDs) == 0 {
+		return NewValidationError("READING_EVIDENCE_REQUIRED", "释读缺少证据", "reading.evidence_ids", "至少一项")
 	}
 	if reading.ID == "" {
 		reading.ID = NewID("rea")
 	}
-	reading.EvidenceIDs = copyIDs(reading.EvidenceIDs)
+	evidence := make(map[ID]struct{}, len(reading.EvidenceIDs))
+	reading.EvidenceIDs = reading.EvidenceIDs[:0]
+	for _, id := range reading.EvidenceIDs {
+		if id == "" {
+			continue
+		}
+		if _, exists := evidence[id]; exists {
+			continue
+		}
+		evidence[id] = struct{}{}
+		reading.EvidenceIDs = append(reading.EvidenceIDs, id)
+	}
+	for index := range g.Readings {
+		existing := &g.Readings[index]
+		if existing.Text != reading.Text {
+			continue
+		}
+		existing.Gloss = reading.Gloss
+		existing.Reliability = reading.Reliability
+		existing.Approved = existing.Approved || reading.Approved
+		existing.EvidenceIDs = copyIDs(reading.EvidenceIDs)
+		g.touch(actor, "replace normalized reading", now)
+		return nil
+	}
 	g.Readings = append(g.Readings, reading)
-	g.touch(actor, "add parallel reading", now)
+	g.touch(actor, "add normalized reading", now)
 	return nil
 }
 
 func (g *Glyph) ApprovedReadings() []Reading {
 	result := make([]Reading, 0, len(g.Readings))
 	for _, reading := range g.Readings {
-		if reading.Approved {
-			reading.EvidenceIDs = copyIDs(reading.EvidenceIDs)
-			result = append(result, reading)
+		if !reading.Approved || reading.Reliability != ReliabilityHigh {
+			continue
 		}
+		result = append(result, reading)
 	}
 	sort.SliceStable(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	return result

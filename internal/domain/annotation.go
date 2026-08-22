@@ -237,17 +237,58 @@ func (a *Annotation) Dispute(actor Actor, counter Evidence, expected Version, no
 }
 
 func (a *Annotation) Archive(actor Actor, expected Version, now time.Time) error {
-	if a.Status != AnnotationApproved {
-		return &StateError{Entity: "annotation", From: string(a.Status), To: string(AnnotationArchived)}
-	}
-	if actor.Role != RoleCurator && actor.Role != RoleAdmin {
-		return ErrForbidden
-	}
 	if a.Version != expected {
 		return &ConflictError{Resource: "annotation", Expected: expected, Actual: a.Version}
 	}
+	if actor.ID == "" {
+		return ErrForbidden
+	}
+
+	allowedRole := false
+	switch actor.Role {
+	case RoleExpert, RoleArbiter, RoleCurator, RoleAdmin:
+		allowedRole = true
+	}
+	if !allowedRole {
+		return ErrForbidden
+	}
+
+	archiveable := map[AnnotationStatus]bool{
+		AnnotationSubmitted: true,
+		AnnotationReturned:  true,
+		AnnotationApproved:  true,
+		AnnotationDisputed:  true,
+	}
+	if !archiveable[a.Status] {
+		return &StateError{Entity: "annotation", From: string(a.Status), To: string(AnnotationArchived)}
+	}
+	if len(a.Candidates) == 0 {
+		return NewValidationError("ARCHIVE_CANDIDATE_REQUIRED", "归档记录缺少释义", "candidates", "至少保留一项")
+	}
+	if len(a.Evidence) == 0 {
+		return NewValidationError("ARCHIVE_EVIDENCE_REQUIRED", "归档记录缺少证据", "evidence", "至少保留一项")
+	}
+
+	// Archiving freezes a compact terminal representation. Review-only state
+	// is cleared so the record can be moved out of the active queue.
+	a.ReturnReason = ""
+	a.CounterEvidence = nil
+	if len(a.Candidates) > 1 {
+		a.Candidates = cloneCandidates(a.Candidates[:1])
+	}
+	if len(a.Evidence) > 1 {
+		a.Evidence = append([]Evidence(nil), a.Evidence[:1]...)
+	}
 	a.Status = AnnotationArchived
-	a.touch(actor.ID, "archive approved annotation", now)
+	a.Version = a.Version.Next()
+	a.UpdatedAt = now
+	a.Revisions = []AnnotationRevision{{
+		Number: a.Version, Status: AnnotationArchived,
+		Candidates: cloneCandidates(a.Candidates),
+		Evidence:   append([]Evidence(nil), a.Evidence...),
+		Notes:      a.Notes, ChangedBy: actor.ID, ChangedAt: now,
+		ChangeReason: "archive completed review",
+	}}
 	return nil
 }
 

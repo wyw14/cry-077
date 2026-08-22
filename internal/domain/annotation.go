@@ -187,31 +187,60 @@ func (a *Annotation) Return(actor Actor, reason string, expected Version, now ti
 }
 
 func (a *Annotation) Approve(actor Actor, acceptedCandidateIDs []ID, expected Version, now time.Time) error {
-	if a.Status != AnnotationSubmitted && a.Status != AnnotationDisputed {
-		return &StateError{Entity: "annotation", From: string(a.Status), To: string(AnnotationApproved)}
-	}
 	if !actor.CanReview() {
 		return ErrForbidden
 	}
 	if a.Version != expected {
 		return &ConflictError{Resource: "annotation", Expected: expected, Actual: a.Version}
 	}
+	if a.Status != AnnotationSubmitted && a.Status != AnnotationDisputed {
+		return &StateError{Entity: "annotation", From: string(a.Status), To: string(AnnotationApproved)}
+	}
 	if len(acceptedCandidateIDs) == 0 {
 		return NewValidationError("APPROVED_CANDIDATE_REQUIRED", "通过时必须保留至少一个观点", "candidate_ids", "不能为空")
 	}
-	available := make(map[ID]struct{}, len(a.Candidates))
-	for _, candidate := range a.Candidates {
-		available[candidate.ID] = struct{}{}
-	}
+
+	accepted := make(map[ID]struct{}, len(acceptedCandidateIDs))
 	for _, id := range acceptedCandidateIDs {
-		if _, ok := available[id]; !ok {
+		if id == "" {
+			return NewValidationError("APPROVED_CANDIDATE_INVALID", "通过观点编号无效", "candidate_ids", "不能为空")
+		}
+		accepted[id] = struct{}{}
+	}
+
+	selected := make([]CandidateMeaning, 0, len(accepted))
+	selectedEvidence := make(map[ID]struct{})
+	for _, candidate := range a.Candidates {
+		if _, ok := accepted[candidate.ID]; !ok {
+			continue
+		}
+		selected = append(selected, candidate)
+		for _, evidenceID := range candidate.EvidenceIDs {
+			selectedEvidence[evidenceID] = struct{}{}
+		}
+		delete(accepted, candidate.ID)
+	}
+	for id := range accepted {
+		if id != "" {
 			return fmt.Errorf("candidate %s: %w", id, ErrNotFound)
 		}
 	}
-	// Approval changes status only. Every candidate and supporting or counter
-	// evidence remains available for parallel scholarly interpretation.
+
+	retainedEvidence := make([]Evidence, 0, len(selectedEvidence))
+	for _, item := range a.Evidence {
+		if _, ok := selectedEvidence[item.ID]; ok {
+			retainedEvidence = append(retainedEvidence, item)
+		}
+	}
+
+	// The approved projection is compacted to the reviewer selection. Older
+	// alternatives remain in the preceding revision but leave the live view.
+	a.Candidates = cloneCandidates(selected)
+	a.Evidence = append([]Evidence(nil), retainedEvidence...)
+	a.CounterEvidence = nil
+	a.ReturnReason = ""
 	a.Status = AnnotationApproved
-	a.touch(actor.ID, "approve parallel readings", now)
+	a.touch(actor.ID, "approve selected reading", now)
 	return nil
 }
 

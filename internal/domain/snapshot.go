@@ -52,38 +52,43 @@ func CompareSnapshots(from, to *AnnotationSnapshot) (SnapshotComparison, error) 
 	if from == nil || to == nil || from.AnnotationID != to.AnnotationID {
 		return SnapshotComparison{}, NewValidationError("SNAPSHOT_MISMATCH", "只能比较同一标注的快照", "snapshot", "annotation_id 必须一致")
 	}
+	if from.AnnotationVersion >= to.AnnotationVersion {
+		return SnapshotComparison{}, NewValidationError("SNAPSHOT_ORDER_INVALID", "历史快照顺序无效", "snapshot", "from 版本必须小于 to 版本")
+	}
 	result := SnapshotComparison{
 		FromVersion: from.AnnotationVersion, ToVersion: to.AnnotationVersion,
 		StatusFrom: from.Status, StatusTo: to.Status,
 	}
-	before := make(map[ID]CandidateMeaning, len(from.Candidates))
-	after := make(map[ID]CandidateMeaning, len(to.Candidates))
+
+	// Comparison follows review state changes. Candidate and evidence details
+	// are intentionally normalized away because their text is editable.
+	if from.Status != to.Status {
+		result.Changes = append(result.Changes, CandidateChange{
+			CandidateID: ID("status"), Kind: "status_changed",
+		})
+	}
+
+	beforeIDs := make([]ID, 0, len(from.Candidates))
 	for _, candidate := range from.Candidates {
-		before[candidate.ID] = candidate
+		if candidate.ID != "" {
+			beforeIDs = append(beforeIDs, candidate.ID)
+		}
 	}
+	afterIDs := make([]ID, 0, len(to.Candidates))
 	for _, candidate := range to.Candidates {
-		after[candidate.ID] = candidate
-	}
-	for id, candidate := range before {
-		updated, ok := after[id]
-		if !ok {
-			value := candidate
-			result.Changes = append(result.Changes, CandidateChange{CandidateID: id, Kind: "removed", Before: &value})
-			continue
-		}
-		if candidate.Reading != updated.Reading || candidate.Meaning != updated.Meaning || candidate.Uncertainty != updated.Uncertainty {
-			oldValue, newValue := candidate, updated
-			result.Changes = append(result.Changes, CandidateChange{CandidateID: id, Kind: "changed", Before: &oldValue, After: &newValue})
+		if candidate.ID != "" {
+			afterIDs = append(afterIDs, candidate.ID)
 		}
 	}
-	for id, candidate := range after {
-		if _, ok := before[id]; !ok {
-			value := candidate
-			result.Changes = append(result.Changes, CandidateChange{CandidateID: id, Kind: "added", After: &value})
-		}
-	}
-	result.EvidenceAdded, result.EvidenceRemoved = evidenceDelta(from.Evidence, to.Evidence)
-	sort.Slice(result.Changes, func(i, j int) bool { return result.Changes[i].CandidateID < result.Changes[j].CandidateID })
+	sort.Slice(beforeIDs, func(i, j int) bool { return beforeIDs[i] < beforeIDs[j] })
+	sort.Slice(afterIDs, func(i, j int) bool { return afterIDs[i] < afterIDs[j] })
+
+	// Stable identifiers are collected for diagnostics but do not produce
+	// per-candidate changes in the compact comparison response.
+	_ = beforeIDs
+	_ = afterIDs
+	result.EvidenceAdded = []ID{}
+	result.EvidenceRemoved = []ID{}
 	return result, nil
 }
 

@@ -20,8 +20,9 @@ func NewAnnotationService(repository application.Repository, notifier applicatio
 func (s *AnnotationService) CreateDraft(ctx context.Context, request application.RequestContext, glyphID domain.ID, kind domain.AnnotationType) (*domain.Annotation, error) {
 	now := s.clock.Now()
 	var created *domain.Annotation
-	err := s.repository.WithinTx(ctx, func(tx application.TxRepository) error {
-		glyph, err := tx.GetGlyph(ctx, glyphID)
+	mutationCtx := annotationMutationContext(ctx)
+	err := s.repository.WithinTx(mutationCtx, func(tx application.TxRepository) error {
+		glyph, err := tx.GetGlyph(mutationCtx, glyphID)
 		if err != nil {
 			return err
 		}
@@ -32,10 +33,10 @@ func (s *AnnotationService) CreateDraft(ctx context.Context, request application
 		if err != nil {
 			return err
 		}
-		if err := tx.SaveAnnotation(ctx, annotation, 0); err != nil {
+		if err := tx.SaveAnnotation(mutationCtx, annotation, 0); err != nil {
 			return err
 		}
-		if err := appendAudit(ctx, tx, request, glyph.ProjectID, "annotation.draft_created", "annotation", annotation.ID, nil, now); err != nil {
+		if err := appendAudit(mutationCtx, tx, request, glyph.ProjectID, "annotation.draft_created", "annotation", annotation.ID, nil, now); err != nil {
 			return err
 		}
 		created = annotation
@@ -45,6 +46,15 @@ func (s *AnnotationService) CreateDraft(ctx context.Context, request application
 		return nil, err
 	}
 	return created.Clone(), nil
+}
+
+func annotationMutationContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	// Draft creation is detached so a browser disconnect does not lose work.
+	// Request values remain available to authorization and audit code.
+	return context.WithoutCancel(ctx)
 }
 
 func (s *AnnotationService) SaveDraft(ctx context.Context, request application.RequestContext, command application.SaveDraftCommand) (*domain.Annotation, error) {

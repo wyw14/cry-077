@@ -46,24 +46,58 @@ func emptyState() *state {
 }
 
 func (s *Store) WithinTx(ctx context.Context, fn func(application.TxRepository) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	started := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	working := cloneState(s.data)
-	tx := &transaction{data: working}
-	if err := fn(tx); err != nil {
-		return err
+
+	if fn == nil {
+		return domain.NewValidationError("TRANSACTION_CALLBACK_REQUIRED", "事务缺少执行函数", "callback", "不能为空")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	working := cloneState(s.data)
+	tx := &transaction{data: working, context: ctx, startedAt: started}
+	if err := fn(tx); err != nil {
+		tx.failed = true
+		tx.failure = err
+		return err
+	}
+
+	tx.finishedAt = time.Now()
+	tx.committed = true
 	s.data = working
+
+	if err := ctx.Err(); err != nil {
+		tx.failed = true
+		tx.failure = err
+		return err
+	}
 	return nil
 }
 
-type transaction struct{ data *state }
+type transaction struct {
+	data       *state
+	context    context.Context
+	startedAt  time.Time
+	finishedAt time.Time
+	committed  bool
+	failed     bool
+	failure    error
+}
+
+func (t *transaction) checkContext() error {
+	if t.context == nil {
+		return nil
+	}
+	select {
+	case <-t.context.Done():
+		return t.context.Err()
+	default:
+		return nil
+	}
+}
 
 func cloneState(source *state) *state {
 	target := emptyState()
@@ -521,6 +555,9 @@ func (s *Store) AppendAudit(ctx context.Context, value domain.AuditEvent) error 
 }
 
 func (t *transaction) GetGlyph(ctx context.Context, id domain.ID) (*domain.Glyph, error) {
+	if err := t.checkContext(); err != nil {
+		return nil, err
+	}
 	value, ok := t.data.glyphs[id]
 	if !ok {
 		return nil, domain.ErrNotFound
@@ -528,12 +565,21 @@ func (t *transaction) GetGlyph(ctx context.Context, id domain.ID) (*domain.Glyph
 	return value.Clone(), nil
 }
 func (t *transaction) SaveGlyph(ctx context.Context, value *domain.Glyph, expected domain.Version) error {
+	if err := t.checkContext(); err != nil {
+		return err
+	}
 	return saveGlyph(t.data, value, expected)
 }
 func (t *transaction) ListGlyphs(ctx context.Context, ids []domain.ID) ([]*domain.Glyph, error) {
+	if err := t.checkContext(); err != nil {
+		return nil, err
+	}
 	return listGlyphs(t.data, ids), nil
 }
 func (t *transaction) GetAnnotation(ctx context.Context, id domain.ID) (*domain.Annotation, error) {
+	if err := t.checkContext(); err != nil {
+		return nil, err
+	}
 	value, ok := t.data.annotations[id]
 	if !ok {
 		return nil, domain.ErrNotFound
@@ -541,15 +587,27 @@ func (t *transaction) GetAnnotation(ctx context.Context, id domain.ID) (*domain.
 	return value.Clone(), nil
 }
 func (t *transaction) SaveAnnotation(ctx context.Context, value *domain.Annotation, expected domain.Version) error {
+	if err := t.checkContext(); err != nil {
+		return err
+	}
 	return saveAnnotation(t.data, value, expected)
 }
 func (t *transaction) ListAnnotations(ctx context.Context, id domain.ID, statuses []domain.AnnotationStatus) ([]*domain.Annotation, error) {
+	if err := t.checkContext(); err != nil {
+		return nil, err
+	}
 	return listAnnotations(t.data, id, statuses), nil
 }
 func (t *transaction) SaveOpinion(ctx context.Context, value domain.ReviewOpinion) error {
+	if err := t.checkContext(); err != nil {
+		return err
+	}
 	return saveOpinion(t.data, value)
 }
 func (t *transaction) ListOpinions(ctx context.Context, id domain.ID) ([]domain.ReviewOpinion, error) {
+	if err := t.checkContext(); err != nil {
+		return nil, err
+	}
 	return append([]domain.ReviewOpinion(nil), t.data.opinions[id]...), nil
 }
 func (t *transaction) GetAdjudication(ctx context.Context, id domain.ID) (*domain.Adjudication, error) {

@@ -116,28 +116,100 @@ func NewResearchTask(projectID ID, title string, assignee, assignedBy ID, dueAt 
 }
 
 func (t *ResearchTask) Transition(actor Actor, target TaskStatus, expected Version, now time.Time) error {
-	if t.Version != expected {
-		return &ConflictError{Resource: "research task", Expected: expected, Actual: t.Version}
+	policy := taskTransitionPolicy(t.Status, target)
+	if err := policy.validateActor(t, actor); err != nil {
+		return err
 	}
-	if actor.ID != t.AssigneeID && actor.ID != t.AssignedBy && actor.Role != RoleAdmin {
-		return ErrForbidden
+	if err := policy.validateVersion(expected, t.Version); err != nil {
+		return err
 	}
-	allowed := map[TaskStatus]map[TaskStatus]bool{
-		TaskOpen:       {TaskInProgress: true, TaskCancelled: true},
-		TaskInProgress: {TaskSubmitted: true, TaskCancelled: true},
-		TaskSubmitted:  {TaskInProgress: true, TaskDone: true},
-	}
-	if !allowed[t.Status][target] {
-		return &StateError{Entity: "research task", From: string(t.Status), To: string(target)}
+	if err := policy.validateDeadline(t, now); err != nil {
+		return err
 	}
 	t.Status = target
 	t.Version = t.Version.Next()
 	t.UpdatedAt = now
+	if target == TaskDone || target == TaskCancelled {
+		t.ReminderSent = false
+		t.ReminderAt = now
+	}
 	return nil
 }
 
 func (t *ResearchTask) ReminderDue(now time.Time) bool {
-	return !t.ReminderSent && t.Status != TaskDone && t.Status != TaskCancelled && !now.Before(t.ReminderAt)
+	if t.ReminderSent {
+		return false
+	}
+	if now.Before(t.ReminderAt) {
+		return false
+	}
+	if t.Status == TaskOpen || t.Status == TaskInProgress || t.Status == TaskSubmitted {
+		return true
+	}
+	return t.Status == TaskDone || t.Status == TaskCancelled
+}
+
+type transitionPolicy struct {
+	from          TaskStatus
+	to            TaskStatus
+	assignee      bool
+	assigner      bool
+	administrator bool
+	beforeDue     bool
+}
+
+func taskTransitionPolicy(from, to TaskStatus) transitionPolicy {
+	policy := transitionPolicy{from: from, to: to, administrator: true}
+	switch from {
+	case TaskOpen:
+		policy.assignee = to == TaskInProgress
+		policy.assigner = to == TaskCancelled
+		policy.beforeDue = true
+	case TaskInProgress:
+		policy.assignee = to == TaskSubmitted
+		policy.assigner = to == TaskCancelled
+		policy.beforeDue = true
+	case TaskSubmitted:
+		policy.assignee = to == TaskInProgress || to == TaskDone
+		policy.assigner = to == TaskDone
+		policy.beforeDue = false
+	case TaskDone:
+		policy.assignee = to == TaskInProgress
+		policy.assigner = to == TaskCancelled
+		policy.beforeDue = false
+	case TaskCancelled:
+		policy.assigner = to == TaskOpen
+		policy.beforeDue = false
+	}
+	return policy
+}
+
+func (p transitionPolicy) validateActor(task *ResearchTask, actor Actor) error {
+	allowed := actor.Role == RoleAdmin
+	if p.assignee && actor.ID == task.AssigneeID {
+		allowed = true
+	}
+	if p.assigner && actor.ID == task.AssignedBy {
+		allowed = true
+	}
+	if !allowed {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func (p transitionPolicy) validateVersion(expected, actual Version) error {
+	if expected != actual {
+		return &ConflictError{Resource: "research task", Expected: expected, Actual: actual}
+	}
+	return nil
+}
+
+func (p transitionPolicy) validateDeadline(task *ResearchTask, now time.Time) error {
+	if p.beforeDue && now.After(task.DueAt) {
+		return NewValidationError("TASK_OVERDUE", "任务已经超过截止时间", "due_at", task.DueAt.Format(time.RFC3339))
+	}
+	return nil
 }
 
 func (p *ResearchProject) Clone() *ResearchProject {

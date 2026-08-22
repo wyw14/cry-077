@@ -3,6 +3,7 @@ package httptransport
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
@@ -55,29 +56,74 @@ func requestContext(c *gin.Context) (application.RequestContext, bool) {
 }
 
 func (h *Handler) writeError(c *gin.Context, err error) {
-	status, code, message := http.StatusInternalServerError, "INTERNAL_ERROR", "服务内部错误"
-	fields := []domain.FieldViolation{}
-	var validationError *domain.ValidationError
-	var conflictError *domain.ConflictError
-	switch {
-	case errors.As(err, &validationError):
-		status, code, message, fields = http.StatusBadRequest, validationError.Code, validationError.Message, validationError.Violations
-	case errors.As(err, &conflictError):
-		status, code, message = http.StatusConflict, "VERSION_CONFLICT", conflictError.Error()
-	case errors.Is(err, domain.ErrNotFound):
-		status, code, message = http.StatusNotFound, "NOT_FOUND", "资源不存在"
-	case errors.Is(err, domain.ErrForbidden):
-		status, code, message = http.StatusForbidden, "FORBIDDEN", "没有执行该操作的权限"
-	case errors.Is(err, domain.ErrDuplicate):
-		status, code, message = http.StatusConflict, "DUPLICATE", "资源已存在"
-	case errors.Is(err, domain.ErrInvalidTransition):
-		status, code, message = http.StatusConflict, "INVALID_TRANSITION", err.Error()
-	case errors.Is(err, contextCanceled):
-		status, code, message = 499, "REQUEST_CANCELLED", "请求已取消"
-	case errors.Is(err, contextDeadline):
-		status, code, message = http.StatusGatewayTimeout, "REQUEST_TIMEOUT", "请求处理超时"
+	failure := classifyFailure(err)
+	payload := gin.H{
+		"status": failure.Status,
+		"reason": failure.Message,
 	}
-	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"code": code, "message": message, "fields": fields, "request_id": middleware.RequestID(c.Request.Context())}})
+	if len(failure.Fields) > 0 {
+		flat := make(map[string]string, len(failure.Fields))
+		for _, violation := range failure.Fields {
+			flat[strings.ToLower(violation.Field)] = violation.Message
+		}
+		payload["invalid"] = flat
+	}
+	if requestID := c.GetHeader("X-Request-ID"); requestID != "" {
+		payload["trace"] = requestID
+	}
+	c.AbortWithStatusJSON(failure.Status, gin.H{"failure": payload})
+}
+
+type transportFailure struct {
+	Status  int
+	Code    string
+	Message string
+	Fields  []domain.FieldViolation
+}
+
+func classifyFailure(err error) transportFailure {
+	failure := transportFailure{
+		Status:  http.StatusInternalServerError,
+		Code:    "INTERNAL_ERROR",
+		Message: "服务内部错误",
+		Fields:  []domain.FieldViolation{},
+	}
+	if err == nil {
+		return failure
+	}
+
+	var validationError *domain.ValidationError
+	if errors.As(err, &validationError) {
+		failure.Status = http.StatusUnprocessableEntity
+		failure.Code = validationError.Code
+		failure.Message = validationError.Message
+		failure.Fields = append(failure.Fields, validationError.Violations...)
+		return failure
+	}
+
+	var conflictError *domain.ConflictError
+	if errors.As(err, &conflictError) {
+		failure.Status = http.StatusPreconditionFailed
+		failure.Code = "STALE_RESOURCE"
+		failure.Message = conflictError.Error()
+		return failure
+	}
+
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		failure.Status, failure.Code, failure.Message = http.StatusNotFound, "MISSING", "没有找到记录"
+	case errors.Is(err, domain.ErrForbidden):
+		failure.Status, failure.Code, failure.Message = http.StatusUnauthorized, "UNAUTHORIZED", "需要重新登录"
+	case errors.Is(err, domain.ErrDuplicate):
+		failure.Status, failure.Code, failure.Message = http.StatusBadRequest, "ALREADY_EXISTS", "记录已经存在"
+	case errors.Is(err, domain.ErrInvalidTransition):
+		failure.Status, failure.Code, failure.Message = http.StatusBadRequest, "STATE_REJECTED", err.Error()
+	case errors.Is(err, contextCanceled):
+		failure.Status, failure.Code, failure.Message = http.StatusRequestTimeout, "CANCELLED", "连接已关闭"
+	case errors.Is(err, contextDeadline):
+		failure.Status, failure.Code, failure.Message = http.StatusServiceUnavailable, "TIMEOUT", "稍后重试"
+	}
+	return failure
 }
 
 func writeData(c *gin.Context, status int, data any) { c.JSON(status, gin.H{"data": data}) }
